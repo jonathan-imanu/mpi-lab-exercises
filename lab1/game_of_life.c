@@ -1,76 +1,141 @@
 #include <mpi.h>
 #include <stdio.h>
+
 #include <stdlib.h>
 
-enum { ROWS = 100, COLS = 200, STEPS = 500 };
+#define NI 200 /* array sizes */
 
-int main(int argc, char **argv)
-{
-    int rank, size;
-    MPI_Init(&argc, &argv);
-    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    MPI_Comm_size(MPI_COMM_WORLD, &size);
-    if (size != 2) {
-        if (rank == 0)
-            fprintf(stderr, "Game of Life requires two ranks\n");
-        MPI_Finalize();
-        return 1;
-    }
-    printf("Rank %d of %d owns rows %d through %d\n", rank, size,
-           rank * ROWS + 1, (rank + 1) * ROWS);
+#define NJ 200
 
-    static int grids[2][ROWS + 2][COLS];
-    int (*current)[COLS] = grids[0];
-    int (*next)[COLS] = grids[1];
-    if (rank == 0) {
-        /* Generate both halves in serial order to reproduce the starting board. */
-        for (int half = 0; half < 2; ++half) {
-            for (int row = 1; row <= ROWS; ++row) {
-                int *cells = half == 0 ? current[row] : current[0];
-                for (int col = 0; col < COLS; ++col)
-                    cells[col] = rand() / ((float)RAND_MAX + 1) >= 0.5;
-                if (half == 1)
-                    MPI_Send(cells, COLS, MPI_INT, 1, 0, MPI_COMM_WORLD);
-            }
-        }
-    } else {
-        for (int row = 1; row <= ROWS; ++row)
-            MPI_Recv(current[row], COLS, MPI_INT, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-    }
+#define NSTEPS 500 /* number of time steps */
 
-    int peer = 1 - rank;
-    for (int step = 0; step < STEPS; ++step) {
-        MPI_Sendrecv(current[1], COLS, MPI_INT, peer, 1,
-                     current[ROWS + 1], COLS, MPI_INT, peer, 1, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-        MPI_Sendrecv(current[ROWS], COLS, MPI_INT, peer, 2,
-                     current[0], COLS, MPI_INT, peer, 2, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-        for (int row = 1; row <= ROWS; ++row) {
-            for (int col = 0; col < COLS; ++col) {
-                int left = (col + COLS - 1) % COLS;
-                int right = (col + 1) % COLS;
-                int neighbors = current[row - 1][left] + current[row - 1][col] + current[row - 1][right]
-                              + current[row][left]                             + current[row][right]
-                              + current[row + 1][left] + current[row + 1][col] + current[row + 1][right];
-                next[row][col] = neighbors == 3 || (neighbors == 2 && current[row][col]);
-            }
-        }
-        int (*swap)[COLS] = current;
-        current = next;
-        next = swap;
-    }
+int main(int argc, char *argv[]) {
+  int i, j, n, im, ip, jm, jp, ni, nj, nsum, isum;
+  int **old, **new;
+  float x;
 
-    int live = 0;
-    for (int row = 1; row <= ROWS; ++row)
-        for (int col = 0; col < COLS; ++col)
-            live += current[row][col];
-
-    if (rank == 0) {
-        int other;
-        MPI_Recv(&other, 1, MPI_INT, peer, 3, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-        printf("Number of live cells = %d\n", live + other);
-    } else {
-        MPI_Send(&live, 1, MPI_INT, peer, 3, MPI_COMM_WORLD);
-    }
+  int rank, size;
+  MPI_Init(&argc, &argv);
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &size);
+  if (size != 2) {
+    if (rank == 0)
+      fprintf(stderr, "Game of Life requires two ranks\n");
     MPI_Finalize();
-    return 0;
+    return 1;
+  }
+  const int rows = NI / 2;
+  const int peer = 1 - rank;
+  printf("Rank %d of %d owns rows %d through %d\n", rank, size, rank * rows + 1,
+         (rank + 1) * rows);
+
+  /* allocate arrays */
+
+  ni = rows + 2;
+  nj = NJ + 2;
+  old = malloc(ni * sizeof(int *));
+  new = malloc(ni * sizeof(int *));
+
+  for (i = 0; i < ni; i++) {
+    old[i] = malloc(nj * sizeof(int));
+    new[i] = malloc(nj * sizeof(int));
+  }
+
+  /* initialize elements of old to 0 or 1 */
+
+  if (rank == 0) {
+    for (i = 1; i <= NI; i++) {
+      int *row = i <= rows ? old[i] : old[0];
+      for (j = 1; j <= NJ; j++) {
+        x = rand() / ((float)RAND_MAX + 1);
+        if (x < 0.5) {
+          row[j] = 0;
+        } else {
+          row[j] = 1;
+        }
+      }
+      if (i > rows)
+        MPI_Send(&row[1], NJ, MPI_INT, peer, 0, MPI_COMM_WORLD);
+    }
+  } else {
+    for (i = 1; i <= rows; i++) {
+      MPI_Recv(&old[i][1], NJ, MPI_INT, peer, 0, MPI_COMM_WORLD,
+               MPI_STATUS_IGNORE);
+    }
+  }
+
+  /*  time steps */
+  for (n = 0; n < NSTEPS; n++) {
+
+    /* left-right boundary conditions */
+
+    for (i = 1; i <= rows; i++) {
+      old[i][0] = old[i][NJ];
+      old[i][NJ + 1] = old[i][1];
+    }
+
+    /* top-bottom boundary conditions */
+    MPI_Sendrecv(old[1], nj, MPI_INT, peer, 1, old[rows + 1], nj, MPI_INT, peer,
+                 1, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    MPI_Sendrecv(old[rows], nj, MPI_INT, peer, 2, old[0], nj, MPI_INT, peer, 2,
+                 MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+
+    for (i = 1; i <= rows; i++) {
+      for (j = 1; j <= NJ; j++) {
+        im = i - 1;
+        ip = i + 1;
+        jm = j - 1;
+        jp = j + 1;
+
+        nsum = old[im][jp] + old[i][jp] + old[ip][jp] + old[im][j] +
+               old[ip][j] + old[im][jm] + old[i][jm] + old[ip][jm];
+
+        switch (nsum) {
+
+        case 3:
+          new[i][j] = 1;
+          break;
+
+        case 2:
+          new[i][j] = old[i][j];
+          break;
+
+        default:
+          new[i][j] = 0;
+        }
+      }
+    }
+
+    /* copy new state into old state */
+
+    for (i = 1; i <= rows; i++) {
+      for (j = 1; j <= NJ; j++) {
+        old[i][j] = new[i][j];
+      }
+    }
+  }
+
+  /*  Iterations are done; sum the number of live cells */
+  isum = 0;
+  for (i = 1; i <= rows; i++) {
+    for (j = 1; j <= NJ; j++) {
+      isum = isum + new[i][j];
+    }
+  }
+  if (rank == 0) {
+    int other;
+    MPI_Recv(&other, 1, MPI_INT, peer, 3, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    printf("\nNumber of live cells = %d\n", isum + other);
+  } else {
+    MPI_Send(&isum, 1, MPI_INT, peer, 3, MPI_COMM_WORLD);
+  }
+
+  for (i = 0; i < ni; i++) {
+    free(old[i]);
+    free(new[i]);
+  }
+  free(old);
+  free(new);
+  MPI_Finalize();
+  return 0;
 }
